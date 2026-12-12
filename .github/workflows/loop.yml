@@ -25,12 +25,12 @@ jobs:
 
       - run: pip install -r requirements.txt
 
-      - name: Chạy bot, 5 phút 1 tin, khoảng 5 giờ 45 phút
+      - name: Chạy bot, 1 giờ 1 tin, khoảng 5 giờ 45 phút
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-          INTERVAL_SEC: "300"
+          INTERVAL_SEC: "3600"
           STOP_AFTER_MIN: "345"
         run: python bot.py
 
