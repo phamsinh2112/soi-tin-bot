@@ -29,6 +29,12 @@ INTERVAL_MIN = int(os.getenv("INTERVAL_MIN", "60"))      # 1 giờ / vòng
 MAX_PER_CYCLE = int(os.getenv("MAX_PER_CYCLE", "1"))      # 1 tin / vòng
 TZ = ZoneInfo(os.getenv("TZ_NAME", "Asia/Ho_Chi_Minh"))
 FONT_PATH = os.getenv("FONT_PATH")                # font Bold hỗ trợ tiếng Việt
+# CHẾ ĐỘ THỬ (chạy trên máy): INTERVAL_SEC=15 -> 15 giây/vòng; MAX_POSTS=5 -> dừng sau 5 bài;
+# TEST_MODE=1 -> không ghi seen.json (không ảnh hưởng bot trên GitHub)
+INTERVAL_SEC = int(os.getenv("INTERVAL_SEC", "0"))
+MAX_POSTS = int(os.getenv("MAX_POSTS", "0"))
+TEST_MODE = os.getenv("TEST_MODE") == "1"
+POSTED = 0
 MAX_WORDS = 280
 CAPTION_LIMIT = 1000   # Telegram: caption ảnh tối đa 1024 ký tự (bot không gửi được dài hơn)
 GREEN = (46, 230, 110)  # màu ngày giờ trên banner
@@ -365,10 +371,12 @@ def build_caption(title: str, body: str) -> str:
 
 
 def post_news(banner: bytes, title: str, body: str) -> None:
+    global POSTED
     # 1 tin nhắn duy nhất: ảnh + (tiêu đề in hoa, nội dung) trong caption
     tg("sendPhoto", data={"chat_id": CHAT_ID, "parse_mode": "HTML",
                           "caption": build_caption(title, body)},
        files={"photo": ("news.jpg", banner, "image/jpeg")})
+    POSTED += 1
 
 
 # ---------------------------------------------------------------- vòng lặp
@@ -390,7 +398,7 @@ def load_state() -> dict:
 
 
 def save_state(st: dict) -> None:
-    if DRY:
+    if DRY or TEST_MODE:
         return
     st["seen"], st["used"] = st["seen"][-3000:], st["used"][-3000:]
     SEEN_FILE.write_text(json.dumps(st, ensure_ascii=False))
@@ -533,7 +541,10 @@ def main() -> None:
         first_run = False
         if DRY or "--once" in sys.argv:
             break
-        time.sleep(INTERVAL_MIN * 60)
+        if MAX_POSTS and POSTED >= MAX_POSTS:
+            print(f"Đã đăng đủ {POSTED} bài thử, dừng.")
+            break
+        time.sleep(INTERVAL_SEC or INTERVAL_MIN * 60)
 
 
 if __name__ == "__main__":
