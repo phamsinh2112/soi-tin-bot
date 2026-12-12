@@ -35,6 +35,8 @@ INTERVAL_SEC = int(os.getenv("INTERVAL_SEC", "0"))
 MAX_POSTS = int(os.getenv("MAX_POSTS", "0"))
 TEST_MODE = os.getenv("TEST_MODE") == "1"
 POSTED = 0
+STOP_AFTER_MIN = int(os.getenv("STOP_AFTER_MIN", "0"))   # tự thoát sau N phút (dùng cho GitHub Actions chạy liên tục)
+START_TS = time.time()
 MAX_WORDS = 280
 CAPTION_LIMIT = 1000   # Telegram: caption ảnh tối đa 1024 ký tự (bot không gửi được dài hơn)
 GREEN = (46, 230, 110)  # màu ngày giờ trên banner
@@ -544,7 +546,11 @@ def main() -> None:
         if MAX_POSTS and POSTED >= MAX_POSTS:
             print(f"Đã đăng đủ {POSTED} bài thử, dừng.")
             break
-        time.sleep(INTERVAL_SEC or INTERVAL_MIN * 60)
+        wait = INTERVAL_SEC or INTERVAL_MIN * 60
+        if STOP_AFTER_MIN and time.time() - START_TS + wait > STOP_AFTER_MIN * 60:
+            print("Hết thời gian của lượt chạy này, thoát để lượt kế tiếp chạy.")
+            break
+        time.sleep(wait)
 
 
 if __name__ == "__main__":

@@ -1,8 +1,6 @@
 name: Dang tin moi gio
 
 on:
-  schedule:
-    - cron: "*/5 * * * *"      # mỗi 5 phút (mức tối thiểu GitHub cho phép; có thể trễ vài phút)
   workflow_dispatch:          # nút chạy tay trên tab Actions
 
 permissions:
