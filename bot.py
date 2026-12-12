@@ -3,6 +3,7 @@
 kèm nội dung tóm tắt dưới 300 từ. Không chèn link Telegram nào vào ảnh."""
 from __future__ import annotations
 
+import calendar
 import io
 import json
 import os
@@ -61,8 +62,14 @@ BODY_FEEDS = {
 VN_FEEDS = {
     "Vietstock Vàng": "https://vietstock.vn/759/hang-hoa/vang-va-kim-loai-quy.rss",
     "CafeF Tài chính QT": "https://cafef.vn/tai-chinh-quoc-te.rss",
+    "CafeF Vĩ mô": "https://cafef.vn/vi-mo-dau-tu.rss",
     "VnExpress Kinh doanh": "https://vnexpress.net/rss/kinh-doanh.rss",
+    "VnExpress Thế giới": "https://vnexpress.net/rss/the-gioi.rss",
+    "Tuổi Trẻ Thế giới": "https://tuoitre.vn/rss/the-gioi.rss",
+    "VietnamNet Thế giới": "https://vietnamnet.vn/rss/the-gioi.rss",
+    "BeInCrypto VN": "https://vn.beincrypto.com/feed/",
 }
+MAX_AGE_HOURS = int(os.getenv("MAX_AGE_HOURS", "36"))   # chỉ đăng tin mới trong 36 giờ qua
 PENDING_HOURS = int(os.getenv("PENDING_HOURS", "6"))   # chờ bài khớp tối đa bao lâu
 MIN_SHARED = 3                                          # số từ khoá chung tối thiểu
 
@@ -95,23 +102,41 @@ BLOCKLIST = ["horoscope", "recipe", "celebrity", "lottery", "football", "my brot
 
 
 # CHỦ ĐỀ ƯU TIÊN: vàng, BTC/crypto, đồng USD (+ yếu tố tác động: Fed, lạm phát, lợi suất…)
-PRIMARY = ["gold", "bullion", "xau", "bitcoin", "btc", "crypto", "ethereum", "dollar", "usd", "dxy",
-           "greenback", "vàng", "đô la", "đồng usd"]
-SECONDARY = ["fed", "fomc", "powell", "rate cut", "rate hike", "interest rate", "inflation", "cpi",
-             "pce", "nonfarm", "payroll", "treasury", "yield", "tariff", "safe haven", "etf"]
+# BẬC 1 (ưu tiên cao nhất): vàng, bạc, dầu, đồng đô la
+TIER1 = ["gold", "bullion", "xau", "silver", "xag", "oil", "crude", "brent", "wti", "dollar", "usd",
+         "dxy", "greenback", "vàng", "giá bạc", "kim loại quý", "giá dầu", "dầu thô", "xăng dầu",
+         "dầu brent", "đô la", "đồng usd"]
+# BẬC 2: crypto + yếu tố tác động tới vàng/USD
+TIER2 = ["bitcoin", "btc", "crypto", "ethereum", "tiền số", "tiền mã hóa", "fed", "fomc", "powell",
+         "rate cut", "rate hike", "interest rate", "inflation", "cpi", "pce", "nonfarm", "payroll",
+         "treasury", "yield", "tariff", "safe haven", "etf", "lãi suất", "lạm phát", "thuế quan",
+         "trái phiếu"]
+# BẬC 3 (dự phòng): kinh tế, chiến tranh, địa chính trị thế giới
+TIER3 = ["war", "conflict", "sanction", "sanctions", "iran", "russia", "ukraine", "israel", "gaza",
+         "china", "trade", "economy", "economic", "recession", "gdp", "stock", "stocks",
+         "wall street", "markets", "opec", "central bank", "ceasefire", "chiến tranh", "xung đột",
+         "trừng phạt", "kinh tế", "chứng khoán", "thị trường", "ngân hàng trung ương", "đình chiến",
+         "căng thẳng", "nga", "ukraine", "trung đông", "trung quốc", "nhật bản"]
+PRIMARY, SECONDARY = TIER1, TIER2   # tên cũ, giữ để tương thích
+
+
+def _hit(t: str, k: str) -> bool:
+    return re.search(rf"(?<![^\W\d_]){re.escape(k)}(?![^\W\d_])", t) is not None
 
 
 def topic_score(title: str) -> int:
     t = f" {title} ".lower()
-    hit = lambda k: re.search(rf"(?<![a-z]){re.escape(k)}(?![a-z])", t) is not None
-    return 3 * sum(hit(k) for k in PRIMARY) + sum(hit(k) for k in SECONDARY)
+    # "12 tỷ USD", "$5 million"… chỉ là đơn vị tiền, không phải tin về đồng USD
+    t = re.sub(r"(\d|tỷ|triệu|nghìn|ngàn|billion|million|trillion)\s*(usd|đô la)(?![^\W\d_])", " ", t)
+    return (100 * sum(_hit(t, k) for k in TIER1) + 30 * sum(_hit(t, k) for k in TIER2)
+            + 10 * sum(_hit(t, k) for k in TIER3))
 
 
 def is_priority(title: str) -> bool:
     t = f" {title} ".lower()
     if any(b in t for b in BLOCKLIST):
         return False
-    return any(re.search(rf"(?<![a-z]){re.escape(k)}(?![a-z])", t) for k in PRIMARY)
+    return topic_score(title) > 0
 
 
 def is_relevant(title: str, summary: str) -> bool:
@@ -350,13 +375,18 @@ def post_news(banner: bytes, title: str, body: str) -> None:
 DRY = "--dry" in sys.argv
 
 
+def is_fresh(e) -> bool:
+    t = e.get("published_parsed") or e.get("updated_parsed")
+    return True if not t else (time.time() - calendar.timegm(t)) < MAX_AGE_HOURS * 3600
+
+
 def load_state() -> dict:
     if SEEN_FILE.exists():
         d = json.loads(SEEN_FILE.read_text())
-        if isinstance(d, dict):
-            return {"seen": d.get("seen", []), "pending": d.get("pending", {}), "used": d.get("used", [])}
-        return {"seen": d, "pending": {}, "used": []}
-    return {"seen": [], "pending": {}, "used": []}
+        if isinstance(d, dict) and d.get("v") == 2:
+            return {"v": 2, "seen": d.get("seen", []), "pending": d.get("pending", {}),
+                    "used": d.get("used", [])}
+    return {"v": 2, "seen": [], "pending": {}, "used": []}
 
 
 def save_state(st: dict) -> None:
@@ -402,14 +432,8 @@ def run_cycle(st: dict, first_run: bool) -> None:
         seen.add(uid)
         st["seen"].append(uid)
         title = clean_html(e.title)
-        if first_run and not DRY:       # lần đầu: bỏ qua tin cũ, tránh spam
-            continue
-        if is_priority(title):
+        if is_fresh(e) and is_priority(title):
             st["pending"][uid] = {"title": title, "link": e.link, "ts": now}
-    if first_run and not DRY:
-        print("Khởi tạo: đã ghi nhận tin cũ, bắt đầu theo dõi tin mới.")
-        return
-
     # 2) ghép với bài ở nguồn khác
     body = collect_body()
     posted = 0
@@ -448,48 +472,52 @@ def run_cycle(st: dict, first_run: bool) -> None:
                 break
             except Exception as ex:
                 print(f"Lỗi khi đăng '{sig['title']}': {ex}")
+    if posted == 0 and not DRY:
+        print("Không có tin ghép được: dùng tin tiếng Việt dự phòng.")
+        run_cycle_nokey(st)
 
 
-def run_cycle_nokey(st: dict, first_run: bool) -> None:
-    """Không dùng Claude: đăng thẳng tin tiếng Việt (tiêu đề in hoa + nội dung rút gọn)."""
+def run_cycle_nokey(st: dict, first_run: bool = False) -> bool:
+    """Không dùng Claude: đăng thẳng tin tiếng Việt, chọn tin ưu tiên cao nhất trong 36 giờ qua.
+    Trả về True nếu đã đăng."""
     seen = set(st["seen"])
-    fresh = []
+    cands = []
     for source, url in VN_FEEDS.items():
         try:
             f = feedparser.parse(url, agent=UA["User-Agent"])
         except Exception as e:
             print(f"[{source}] lỗi feed: {e}")
             continue
-        for e in f.entries[:15]:
+        for e in f.entries[:25]:
             uid = e.get("id") or e.link
-            if uid in seen:
-                continue
-            seen.add(uid)
-            st["seen"].append(uid)
             title = clean_html(e.title)
-            if not first_run or DRY:
-                if is_priority(title):
-                    fresh.append((topic_score(title), source, e, title))
-    if first_run and not DRY:
-        print("Khởi tạo: đã ghi nhận tin cũ, bắt đầu theo dõi tin mới.")
-        return
-    for score, source, e, title in sorted(fresh, key=lambda x: -x[0])[:MAX_PER_CYCLE * 4]:
+            if uid in seen or not is_fresh(e) or not is_priority(title):
+                continue
+            t = e.get("published_parsed")
+            cands.append((topic_score(title), calendar.timegm(t) if t else 0, source, e, title, uid))
+    cands.sort(key=lambda x: (-x[0], -x[1]))
+    for score, _, source, e, title, uid in cands[:6]:
         img_url = find_image_url(e)
         if not img_url:
+            st["seen"].append(uid)          # không có ảnh: bỏ, đừng thử lại
             continue
         raw = clean_html(e.get("summary", ""))
         if len(raw.split()) < 40:
             raw = fetch_article_text(e.link) or raw
         if DRY:
-            print(f"\n[TIN VN] {source}: {title}\n   ảnh: {img_url}\n   nội dung: {raw[:200]}")
+            print(f"\n[TIN VN] điểm {score} | {source}: {title}\n   ảnh: {img_url}\n   nội dung: {raw[:160]}")
             continue
         try:
             banner = make_banner(img_url, title, datetime.now(TZ))
             post_news(banner, title, raw)
-            print(f"Đã đăng: {title} ({source})")
-            return
+            st["seen"].append(uid)
+            print(f"Đã đăng: {title} ({source}, điểm {score})")
+            return True
         except Exception as ex:
             print(f"Lỗi khi đăng '{title}': {ex}")
+    if not DRY:
+        print("Không có tin phù hợp để đăng lần này.")
+    return False
 
 
 def main() -> None:
