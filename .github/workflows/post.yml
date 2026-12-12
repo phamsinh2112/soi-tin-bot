@@ -1,0 +1,44 @@
+name: Dang tin moi gio
+
+on:
+  schedule:
+    - cron: "0 * * * *"      # mỗi giờ (giờ UTC, GitHub có thể trễ vài phút)
+  workflow_dispatch:          # nút chạy tay trên tab Actions
+
+permissions:
+  contents: write             # để lưu seen.json (danh sách tin đã đăng)
+
+concurrency:
+  group: tin-thi-truong
+  cancel-in-progress: false
+
+jobs:
+  post:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - run: pip install -r requirements.txt
+
+      - name: Chạy bot (1 vòng)
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: python bot.py --once
+
+      - name: Lưu trạng thái
+        run: |
+          if [ -n "$(git status --porcelain seen.json)" ]; then
+            git config user.name "tin-bot"
+            git config user.email "tin-bot@users.noreply.github.com"
+            git add seen.json
+            git commit -m "cap nhat seen.json"
+            git push
+          fi

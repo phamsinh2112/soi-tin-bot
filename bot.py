@@ -1,0 +1,512 @@
+#!/usr/bin/env python3
+"""Bot Telegram đăng tin thị trường: ảnh banner (tiêu đề + ngày giờ + ảnh gốc của tin)
+kèm nội dung tóm tắt dưới 300 từ. Không chèn link Telegram nào vào ảnh."""
+from __future__ import annotations
+
+import io
+import json
+import os
+import re
+import sys
+import textwrap
+import time
+from datetime import datetime
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+import feedparser
+import requests
+from bs4 import BeautifulSoup
+from PIL import Image, ImageDraw, ImageFont
+
+# ---------------------------------------------------------------- cấu hình
+BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
+CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")          # @tenkenh hoặc -100xxxxxxxxxx
+ANTHROPIC_API_KEY = os.getenv("ANTHROPIC_API_KEY")  # tuỳ chọn: tóm tắt tiếng Việt
+CLAUDE_MODEL = os.getenv("CLAUDE_MODEL", "claude-haiku-5-5")
+INTERVAL_MIN = int(os.getenv("INTERVAL_MIN", "60"))      # 1 giờ / vòng
+MAX_PER_CYCLE = int(os.getenv("MAX_PER_CYCLE", "1"))      # 1 tin / vòng
+TZ = ZoneInfo(os.getenv("TZ_NAME", "Asia/Ho_Chi_Minh"))
+FONT_PATH = os.getenv("FONT_PATH")                # font Bold hỗ trợ tiếng Việt
+MAX_WORDS = 280
+CAPTION_LIMIT = 1000   # Telegram: caption ảnh tối đa 1024 ký tự (bot không gửi được dài hơn)
+GREEN = (46, 230, 110)  # màu ngày giờ trên banner
+BOLD_FONT = Path(__file__).with_name("fonts") / "BeVietnamPro-Black.ttf"
+SEEN_FILE = Path(__file__).with_name("seen.json")
+UA = {"User-Agent": "Mozilla/5.0 (compatible; MarketNewsBot/1.0)"}
+
+# TÍN HIỆU: chỉ lấy tiêu đề để biết tin nóng (Investing không cho đọc thân bài/ảnh).
+SIGNAL_FEEDS = {
+    "Investing.com": [
+        "https://www.investing.com/rss/news_1.rss",    # tin chung
+        "https://www.investing.com/rss/news_11.rss",   # hàng hóa
+        "https://www.investing.com/rss/news_14.rss",   # kinh tế
+        "https://www.investing.com/rss/news_95.rss",   # chỉ báo kinh tế
+        "https://www.investing.com/rss/news_301.rss",  # crypto
+    ],
+}
+# THÂN BÀI + ẢNH: bot tìm bài cùng chủ đề ở các nguồn này.
+BODY_FEEDS = {
+    "FXStreet": "https://www.fxstreet.com/rss/news",
+    "MarketWatch": "https://feeds.content.dowjones.io/public/rss/mw_topstories",
+    "CNBC Markets": "https://search.cnbc.com/rs/search/combinedcms/view.xml?partnerId=wrss01&id=20910258",
+    "CNBC World": "https://search.cnbc.com/rs/search/combinedcms/view.xml?partnerId=wrss01&id=100727362",
+    "OilPrice": "https://oilprice.com/rss/main",
+    "Cointelegraph": "https://cointelegraph.com/rss",
+    "CoinDesk": "https://www.coindesk.com/arc/outboundfeeds/rss/",
+    "FXEmpire": "https://www.fxempire.com/api/v1/en/articles/rss/news",
+    "BBC Business": "https://feeds.bbci.co.uk/news/business/rss.xml",
+}
+# CHẾ ĐỘ KHÔNG CẦN API KEY: lấy thẳng tin tiếng Việt từ các báo Việt, lọc theo vàng/BTC/USD.
+VN_FEEDS = {
+    "Vietstock Vàng": "https://vietstock.vn/759/hang-hoa/vang-va-kim-loai-quy.rss",
+    "CafeF Tài chính QT": "https://cafef.vn/tai-chinh-quoc-te.rss",
+    "VnExpress Kinh doanh": "https://vnexpress.net/rss/kinh-doanh.rss",
+}
+PENDING_HOURS = int(os.getenv("PENDING_HOURS", "6"))   # chờ bài khớp tối đa bao lâu
+MIN_SHARED = 3                                          # số từ khoá chung tối thiểu
+
+# Bộ lọc: tin phải chứa ít nhất 1 từ khoá (không phân biệt hoa thường)
+# trong tiêu đề hoặc mô tả. Sửa danh sách này để mở rộng/thu hẹp chủ đề.
+KEYWORDS = [
+    # kim loại & năng lượng
+    "gold", "silver", "xau", "xag", "platinum", "copper", "crude", "brent", "wti", "oil", "opec",
+    "natural gas", "vàng", "giá bạc", "dầu thô", "giá dầu", "giá đồng", "kim loại quý", "xăng dầu",
+    # tiền tệ / forex
+    "forex", "fx", "dollar", "usd", "dxy", "euro", "eur/", "yen", "jpy", "yuan", "cny", "renminbi",
+    "sterling", "gbp", "aud", "cad", "chf", "currency", "exchange rate", "đô la", "đồng usd", "tỷ giá",
+    "nhân dân tệ", "yên nhật",
+    # ngân hàng trung ương, vĩ mô
+    "fed", "federal reserve", "powell", "fomc", "ecb", "boj", "bank of japan", "pboc", "boe",
+    "interest rate", "rate cut", "rate hike", "inflation", "cpi", "pce", "nonfarm", "payroll",
+    "gdp", "treasury", "yield", "tariff", "trade war", "recession", "jobless", "pmi", "retail sales",
+    "lãi suất", "lạm phát", "thuế quan", "trái phiếu", "gdp", "việc làm phi nông nghiệp",
+    # thị trường
+    "stocks", "s&p 500", "nasdaq", "dow", "nikkei", "shanghai", "hang seng", "bitcoin", "wall street",
+    "chứng khoán", "cổ phiếu mỹ", "phố wall",
+    # quốc gia: chỉ tính khi đi kèm chủ đề kinh tế
+    "us economy", "chinese economy", "china economy", "japan economy", "eurozone", "kinh tế mỹ",
+    "kinh tế trung quốc", "kinh tế nhật", "nền kinh tế",
+]
+# Loại tin không liên quan dù có từ khoá (đời sống, giải trí…)
+BLOCKLIST = ["horoscope", "recipe", "celebrity", "lottery", "football", "my brother", "my mother",
+             "my husband", "my wife", "my daughter", "my son", "hàng quán", "giải trí", "world cup", "sports",
+             "di chúc", "tỷ phú", "phá sản", "nvidia", "netflix", "battery", "social support"]
+
+
+# CHỦ ĐỀ ƯU TIÊN: vàng, BTC/crypto, đồng USD (+ yếu tố tác động: Fed, lạm phát, lợi suất…)
+PRIMARY = ["gold", "bullion", "xau", "bitcoin", "btc", "crypto", "ethereum", "dollar", "usd", "dxy",
+           "greenback", "vàng", "đô la", "đồng usd"]
+SECONDARY = ["fed", "fomc", "powell", "rate cut", "rate hike", "interest rate", "inflation", "cpi",
+             "pce", "nonfarm", "payroll", "treasury", "yield", "tariff", "safe haven", "etf"]
+
+
+def topic_score(title: str) -> int:
+    t = f" {title} ".lower()
+    hit = lambda k: re.search(rf"(?<![a-z]){re.escape(k)}(?![a-z])", t) is not None
+    return 3 * sum(hit(k) for k in PRIMARY) + sum(hit(k) for k in SECONDARY)
+
+
+def is_priority(title: str) -> bool:
+    t = f" {title} ".lower()
+    if any(b in t for b in BLOCKLIST):
+        return False
+    return any(re.search(rf"(?<![a-z]){re.escape(k)}(?![a-z])", t) for k in PRIMARY)
+
+
+def is_relevant(title: str, summary: str) -> bool:
+    text = f" {title} {summary} ".lower()
+    if any(b in text for b in BLOCKLIST):
+        return False
+    return any(re.search(rf"(?<![a-z]){re.escape(k)}(?![a-z])", text) for k in KEYWORDS)
+
+
+# ---------------------------------------------------------------- tiện ích
+def load_seen() -> set:
+    return set(json.loads(SEEN_FILE.read_text())) if SEEN_FILE.exists() else set()
+
+
+def save_seen(seen: set) -> None:
+    SEEN_FILE.write_text(json.dumps(sorted(seen)[-3000:]))
+
+
+def clean_html(html: str) -> str:
+    return re.sub(r"\s+", " ", BeautifulSoup(html or "", "html.parser").get_text(" ")).strip()
+
+
+def limit_words(text: str, n: int = MAX_WORDS) -> str:
+    words = text.split()
+    return text if len(words) <= n else " ".join(words[:n]).rstrip(",.;:") + "…"
+
+
+def upscale_url(u: str) -> str:
+    # CafeF: /zoom/600_315/ -> bản lớn hơn
+    u = re.sub(r"/ace/standard/\d+/", "/ace/standard/976/", u)  # BBC
+    return re.sub(r"/zoom/\d+_\d+/", "/zoom/1200_630/", u)
+
+
+def find_image_url(entry) -> str | None:
+    """Lấy đúng ảnh gốc của bài: media tag -> enclosure -> <img> trong nội dung -> og:image."""
+    for key in ("media_content", "media_thumbnail"):
+        for m in entry.get(key, []) or []:
+            if m.get("url"):
+                return m["url"]
+    for link in entry.get("links", []):
+        if link.get("type", "").startswith("image") and link.get("href"):
+            return link["href"]
+    html = " ".join(
+        [entry.get("summary", "")] + [c.get("value", "") for c in entry.get("content", [])]
+    )
+    img = BeautifulSoup(html, "html.parser").find("img")
+    if img and img.get("src"):
+        return img["src"]
+    try:
+        page = requests.get(entry.link, headers=UA, timeout=15).text
+        og = BeautifulSoup(page, "html.parser").find("meta", property="og:image")
+        return og["content"] if og and og.get("content") else None
+    except requests.RequestException:
+        return None
+
+
+def fetch_article_text(url: str) -> str:
+    try:
+        soup = BeautifulSoup(requests.get(url, headers=UA, timeout=15).text, "html.parser")
+        return " ".join(p.get_text(" ", strip=True) for p in soup.find_all("p"))[:6000]
+    except requests.RequestException:
+        return ""
+
+
+# ---------------------------------------------------------------- Claude: dịch + tóm tắt
+def claude(prompt: str, max_tokens: int = 700) -> str:
+    r = requests.post(
+        "https://api.anthropic.com/v1/messages",
+        headers={"x-api-key": ANTHROPIC_API_KEY, "anthropic-version": "2023-06-01",
+                 "content-type": "application/json"},
+        json={"model": CLAUDE_MODEL, "max_tokens": max_tokens,
+              "messages": [{"role": "user", "content": prompt}]},
+        timeout=60,
+    )
+    r.raise_for_status()
+    return r.json()["content"][0]["text"].strip()
+
+
+def translate_title(title: str) -> str:
+    return claude("Dịch tiêu đề tin tài chính sau sang tiếng Việt ngắn gọn, tự nhiên, "
+                  f"giữ nguyên mã/ký hiệu (XAU/USD, Fed, S&P 500…). Chỉ trả về bản dịch:\n{title}", 150)
+
+
+def summarize(headline: str, article_title: str, raw: str) -> str | None:
+    """Tóm tắt tiếng Việt từ bài tham chiếu. Trả None nếu bài không cùng sự kiện với tiêu đề."""
+    out = claude(
+        f"Tiêu đề tin nóng: {headline}\n\nBài tham chiếu: {article_title}\n{raw}\n\n"
+        "Nếu bài tham chiếu KHÔNG nói về cùng sự kiện/chủ đề với tiêu đề tin nóng, "
+        "chỉ trả về đúng một từ: SKIP.\n"
+        "Ngược lại, viết tóm tắt tiếng Việt khoảng 120-150 từ (tối đa 750 ký tự), giọng báo chí trung lập, "
+        "nêu số liệu chính. CHỈ dùng thông tin có trong bài tham chiếu, không bịa, không khuyên "
+        "mua/bán. Chỉ trả về nội dung tóm tắt.")
+    return None if out.upper().startswith("SKIP") else limit_words(out)
+
+
+# ---------------------------------------------------------------- ghép tin
+STOP = set("""the a an and or of to in on at for with as by from is are was were be been it its this that
+these those after before over under into amid than more less new says say said will would could may might
+has have had not but up down out off per vs about against between during while who what when where why how
+all one two three their his her they them you your our us""".split())
+SYN = {"greenback": "dollar", "usd": "dollar", "buck": "dollar", "bullion": "gold", "xau": "gold",
+       "xag": "silver", "crude": "oil", "brent": "oil", "wti": "oil", "yuan": "yuan", "cny": "yuan",
+       "renminbi": "yuan", "jpy": "yen", "eur": "euro", "gbp": "sterling", "pound": "sterling",
+       "federal": "fed", "reserve": "fed", "powell": "fed", "prices": "price", "stocks": "stock",
+       "shares": "stock", "equities": "stock", "yields": "yield", "rates": "rate", "tariffs": "tariff"}
+
+
+def tokens(text: str) -> set:
+    text = text.lower().replace("u.s.", "us").replace("s&p", "sp")
+    out = set()
+    for w in re.findall(r"[a-z0-9]+", text):
+        if w in STOP or len(w) < 3:
+            continue
+        w = SYN.get(w, w)
+        if len(w) > 3 and w.endswith("s") and not w.endswith("ss"):
+            w = w[:-1]
+        out.add(SYN.get(w, w))
+    return out
+
+
+def match_score(sig_tokens: set, entry) -> tuple:
+    t_tok = tokens(clean_html(entry.title))
+    all_tok = t_tok | tokens(clean_html(entry.get("summary", "")))
+    shared_title, shared_all = len(sig_tokens & t_tok), len(sig_tokens & all_tok)
+    ok = (shared_all >= MIN_SHARED and shared_title >= 2
+          and shared_all / max(len(sig_tokens), 1) >= 0.5)
+    return ok, shared_all + shared_title
+
+
+def find_matches(headline: str, body: list, used: set) -> list:
+    sig = tokens(headline)
+    res = []
+    for source, e in body:
+        if (e.get("id") or e.link) in used:
+            continue
+        ok, score = match_score(sig, e)
+        if ok:
+            res.append((score, source, e))
+    return sorted(res, key=lambda x: -x[0])
+
+
+# ---------------------------------------------------------------- banner
+def load_font(size: int) -> ImageFont.FreeTypeFont:
+    candidates = [FONT_PATH, str(BOLD_FONT), "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
+                  "/Library/Fonts/Arial Bold.ttf",
+                  "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+                  "C:/Windows/Fonts/arialbd.ttf"]
+    for p in candidates:
+        if p and Path(p).exists():
+            return ImageFont.truetype(p, size)
+    return ImageFont.load_default()
+
+
+def make_banner(image_url: str, title: str, when: datetime) -> bytes:
+    W, H = 1280, 720
+    resp = requests.get(upscale_url(image_url), headers=UA, timeout=20)
+    if resp.status_code != 200:
+        resp = requests.get(image_url, headers=UA, timeout=20)
+    src = Image.open(io.BytesIO(resp.content)).convert("RGB")
+    # cắt giữa để lấp đầy khung, giữ nguyên ảnh gốc của tin
+    scale = max(W / src.width, H / src.height)
+    src = src.resize((round(src.width * scale), round(src.height * scale)), Image.LANCZOS)
+    left, top = (src.width - W) // 2, (src.height - H) // 2
+    img = src.crop((left, top, left + W, top + H)).convert("RGBA")
+
+    # lớp tối dần ở đáy để chữ dễ đọc
+    grad = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    gd = ImageDraw.Draw(grad)
+    for y in range(H // 3, H):
+        gd.line([(0, y), (W, y)], fill=(0, 0, 0, int(235 * (y - H // 3) / (H - H // 3))))
+    for y in range(0, 170):  # lớp tối nhẹ phía trên cho nhãn + ngày giờ
+        gd.line([(0, y), (W, y)], fill=(0, 0, 0, int(170 * (1 - y / 170))))
+    img = Image.alpha_composite(img, grad)
+    d = ImageDraw.Draw(img)
+
+    # nhãn BREAKING NEWS
+    f_tag, f_date, f_title = load_font(26), load_font(30), load_font(46)
+    d.polygon([(40, 40), (320, 40), (305, 88), (40, 88)], fill=(220, 30, 30))
+    d.text((62, 50), "BREAKING NEWS", font=f_tag, fill="white")
+
+    # ngày giờ góc phải
+    day = when.strftime("%A").upper()
+    stamp = when.strftime("%d/%m/%Y  %H:%M")
+    d.rectangle([W - 40 - 4, 40, W - 40, 100], fill=GREEN)
+    d.text((W - 60, 40), day, font=f_tag, fill=GREEN, anchor="ra", stroke_width=2, stroke_fill="black")
+    d.text((W - 60, 68), stamp, font=f_date, fill=GREEN, anchor="ra", stroke_width=2, stroke_fill="black")
+
+    # tiêu đề
+    lines, cur = [], ""
+    for w in title.upper().split():
+        t = (cur + " " + w).strip()
+        if f_title.getlength(t) <= W - 100:
+            cur = t
+        else:
+            lines.append(cur)
+            cur = w
+    lines = (lines + [cur])[:3]
+    y = H - 50 - len(lines) * 62
+    for ln in lines:
+        d.text((50, y), ln, font=f_title, fill="white")
+        y += 62
+
+    out = io.BytesIO()
+    img.convert("RGB").save(out, "JPEG", quality=92)
+    return out.getvalue()
+
+
+# ---------------------------------------------------------------- Telegram
+def tg(method: str, **kw):
+    r = requests.post(f"https://api.telegram.org/bot{BOT_TOKEN}/{method}", timeout=60, **kw)
+    r.raise_for_status()
+    return r.json()
+
+
+def build_caption(title: str, body: str) -> str:
+    """<b>TIÊU ĐỀ IN HOA</b> + nội dung, vừa trong giới hạn caption, cắt ở cuối câu."""
+    esc = lambda x: x.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    head = f"<b>{esc(title.upper())}</b>\n\n"
+    room = CAPTION_LIMIT - len(head)
+    text = esc(body)
+    if len(text) > room:
+        cut = text[:room]
+        end = max(cut.rfind(". "), cut.rfind("."), cut.rfind("; "))
+        text = cut[:end + 1] if end > room * 0.5 else cut.rstrip() + "…"
+    return head + text
+
+
+def post_news(banner: bytes, title: str, body: str) -> None:
+    # 1 tin nhắn duy nhất: ảnh + (tiêu đề in hoa, nội dung) trong caption
+    tg("sendPhoto", data={"chat_id": CHAT_ID, "parse_mode": "HTML",
+                          "caption": build_caption(title, body)},
+       files={"photo": ("news.jpg", banner, "image/jpeg")})
+
+
+# ---------------------------------------------------------------- vòng lặp
+DRY = "--dry" in sys.argv
+
+
+def load_state() -> dict:
+    if SEEN_FILE.exists():
+        d = json.loads(SEEN_FILE.read_text())
+        if isinstance(d, dict):
+            return {"seen": d.get("seen", []), "pending": d.get("pending", {}), "used": d.get("used", [])}
+        return {"seen": d, "pending": {}, "used": []}
+    return {"seen": [], "pending": {}, "used": []}
+
+
+def save_state(st: dict) -> None:
+    if DRY:
+        return
+    st["seen"], st["used"] = st["seen"][-3000:], st["used"][-3000:]
+    SEEN_FILE.write_text(json.dumps(st, ensure_ascii=False))
+
+
+def collect_body() -> list:
+    body = []
+    for source, url in BODY_FEEDS.items():
+        try:
+            f = feedparser.parse(url, agent=UA["User-Agent"])
+        except Exception as e:
+            print(f"[{source}] lỗi feed: {e}")
+            continue
+        body += [(source, e) for e in f.entries[:30]]
+    return body
+
+
+def collect_signals() -> list:
+    sigs = []
+    for source, urls in SIGNAL_FEEDS.items():
+        for url in urls:
+            try:
+                f = feedparser.parse(url, agent=UA["User-Agent"])
+            except Exception as e:
+                print(f"[{source}] lỗi feed: {e}")
+                continue
+            sigs += [e for e in f.entries[:15]]
+    return sigs
+
+
+def run_cycle(st: dict, first_run: bool) -> None:
+    seen, used = set(st["seen"]), set(st["used"])
+    now = time.time()
+    # 1) tín hiệu mới từ Investing -> hàng chờ
+    for e in collect_signals():
+        uid = e.get("id") or e.link
+        if uid in seen:
+            continue
+        seen.add(uid)
+        st["seen"].append(uid)
+        title = clean_html(e.title)
+        if first_run and not DRY:       # lần đầu: bỏ qua tin cũ, tránh spam
+            continue
+        if is_priority(title):
+            st["pending"][uid] = {"title": title, "link": e.link, "ts": now}
+    if first_run and not DRY:
+        print("Khởi tạo: đã ghi nhận tin cũ, bắt đầu theo dõi tin mới.")
+        return
+
+    # 2) ghép với bài ở nguồn khác
+    body = collect_body()
+    posted = 0
+    for uid, sig in sorted(st["pending"].items(),
+                           key=lambda kv: (-topic_score(kv[1]["title"]), -kv[1]["ts"])):
+        if now - sig["ts"] > PENDING_HOURS * 3600:
+            del st["pending"][uid]
+            print(f"Hết hạn, bỏ qua: {sig['title']}")
+            continue
+        if posted >= MAX_PER_CYCLE:
+            break
+        for score, source, e in find_matches(sig["title"], body, used)[:3]:
+            img_url = find_image_url(e)
+            if not img_url:
+                continue
+            raw = clean_html(e.get("summary", ""))
+            if len(raw.split()) < 80:
+                raw = fetch_article_text(e.link) or raw
+            if DRY:
+                print(f"\n[KHỚP] Investing: {sig['title']}\n   <- {source}: {clean_html(e.title)}"
+                      f" (điểm {score})\n   ảnh: {img_url}")
+                break
+            try:
+                text = summarize(sig["title"], clean_html(e.title), raw)
+                if text is None:
+                    continue            # Claude xác nhận bài không cùng sự kiện
+                title = translate_title(sig["title"])
+                banner = make_banner(img_url, title, datetime.now(TZ))
+                post_news(banner, title, text)
+                used.add(e.get("id") or e.link)
+                st["used"].append(e.get("id") or e.link)
+                del st["pending"][uid]
+                posted += 1
+                print(f"Đã đăng: {title}  (tin: Investing, bài: {source})")
+                time.sleep(3)
+                break
+            except Exception as ex:
+                print(f"Lỗi khi đăng '{sig['title']}': {ex}")
+
+
+def run_cycle_nokey(st: dict, first_run: bool) -> None:
+    """Không dùng Claude: đăng thẳng tin tiếng Việt (tiêu đề in hoa + nội dung rút gọn)."""
+    seen = set(st["seen"])
+    fresh = []
+    for source, url in VN_FEEDS.items():
+        try:
+            f = feedparser.parse(url, agent=UA["User-Agent"])
+        except Exception as e:
+            print(f"[{source}] lỗi feed: {e}")
+            continue
+        for e in f.entries[:15]:
+            uid = e.get("id") or e.link
+            if uid in seen:
+                continue
+            seen.add(uid)
+            st["seen"].append(uid)
+            title = clean_html(e.title)
+            if not first_run or DRY:
+                if is_priority(title):
+                    fresh.append((topic_score(title), source, e, title))
+    if first_run and not DRY:
+        print("Khởi tạo: đã ghi nhận tin cũ, bắt đầu theo dõi tin mới.")
+        return
+    for score, source, e, title in sorted(fresh, key=lambda x: -x[0])[:MAX_PER_CYCLE * 4]:
+        img_url = find_image_url(e)
+        if not img_url:
+            continue
+        raw = clean_html(e.get("summary", ""))
+        if len(raw.split()) < 40:
+            raw = fetch_article_text(e.link) or raw
+        if DRY:
+            print(f"\n[TIN VN] {source}: {title}\n   ảnh: {img_url}\n   nội dung: {raw[:200]}")
+            continue
+        try:
+            banner = make_banner(img_url, title, datetime.now(TZ))
+            post_news(banner, title, raw)
+            print(f"Đã đăng: {title} ({source})")
+            return
+        except Exception as ex:
+            print(f"Lỗi khi đăng '{title}': {ex}")
+
+
+def main() -> None:
+    if not DRY and not (BOT_TOKEN and CHAT_ID):
+        sys.exit("Thiếu TELEGRAM_BOT_TOKEN hoặc TELEGRAM_CHAT_ID.")
+    if not ANTHROPIC_API_KEY:
+        print("Không có ANTHROPIC_API_KEY: chạy chế độ tin tiếng Việt trực tiếp (không dịch/tóm tắt).")
+    first_run = not SEEN_FILE.exists()
+    st = load_state()
+    while True:
+        (run_cycle if ANTHROPIC_API_KEY else run_cycle_nokey)(st, first_run)
+        save_state(st)
+        first_run = False
+        if DRY or "--once" in sys.argv:
+            break
+        time.sleep(INTERVAL_MIN * 60)
+
+
+if __name__ == "__main__":
+    main()
