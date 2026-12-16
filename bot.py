@@ -353,27 +353,66 @@ def make_banner(image_url: str, title: str, when: datetime) -> bytes:
     return out.getvalue()
 
 
+ALERT_BG = Path(__file__).with_name("assets") / "banner.jpg"
+SERIF_FONTS = [str(Path(__file__).with_name("fonts") / "alert.ttf"),
+               "/System/Library/Fonts/Supplemental/Baskerville.ttc"]
+
+
+def alert_font(size: int) -> ImageFont.FreeTypeFont:
+    for p in SERIF_FONTS:
+        if Path(p).exists():
+            return ImageFont.truetype(p, size, index=4) if p.endswith(".ttc") else ImageFont.truetype(p, size)
+    return load_font(size)          # dự phòng: Be Vietnam Pro Black
+
+
 def make_alert_banner(items: list, t: datetime, mins: int) -> bytes:
-    """Banner tin đỏ: nền tối đỏ, không cần ảnh nguồn. items = [(tên, dự báo, kỳ trước)]."""
+    """Banner TIN MẠNH: nền Sói Đọc Nến làm mờ, chữ vàng ở giữa, ngày giờ bạc. items = [(tên, dự báo, kỳ trước)]."""
+    from PIL import ImageFilter
     W, H = 1280, 720
-    img = Image.new("RGB", (W, H), (12, 12, 16))
-    d = ImageDraw.Draw(img)
-    for y in range(H):  # nền chuyển sắc đen -> đỏ sẫm
-        k = y / H
-        d.line([(0, y), (W, y)], fill=(int(14 + 70 * k), int(12 + 6 * k), int(16 + 8 * k)))
-    f_tag, f_date, f_big, f_name, f_sub = load_font(26), load_font(30), load_font(92), load_font(44), load_font(34)
-    d.polygon([(40, 40), (400, 40), (385, 88), (40, 88)], fill=(220, 30, 30))
-    d.text((62, 50), "TIN ĐỎ USD SẮP RA", font=f_tag, fill="white")
-    d.text((W - 60, 40), t.strftime("%A").upper(), font=f_tag, fill=GREEN, anchor="ra", stroke_width=2, stroke_fill="black")
-    d.text((W - 60, 68), t.strftime("%d/%m/%Y  %H:%M"), font=f_date, fill=GREEN, anchor="ra", stroke_width=2, stroke_fill="black")
-    d.text((50, 130), f"CÒN {mins} PHÚT", font=f_big, fill="white")
-    y = 270
-    for name, fc, pv in items[:3]:
-        d.text((50, y), name.upper(), font=f_name, fill="white")
-        d.text((50, y + 58), f"Dự báo: {fc}     Kỳ trước: {pv}", font=f_sub, fill=(255, 205, 80))
-        y += 140
+    sharp = Image.open(ALERT_BG).convert("RGB").resize((W, H), Image.LANCZOS).convert("RGBA")
+    bg = sharp.filter(ImageFilter.GaussianBlur(7))
+    mask = Image.new("L", (W, H), 0)
+    ImageDraw.Draw(mask).rectangle([40, 30, 680, 200], fill=255)      # giữ logo nét
+    bg.paste(sharp, (0, 0), mask.filter(ImageFilter.GaussianBlur(14)))
+    bg = Image.alpha_composite(bg, Image.new("RGBA", (W, H), (0, 0, 0, 110)))
+
+    def paint(text, font, xy, kind, anchor="ma"):
+        nonlocal bg
+        m = Image.new("L", (W, H), 0)
+        ImageDraw.Draw(m).text(xy, text, font=font, fill=255, anchor=anchor)
+        bb = m.getbbox()
+        if not bb:
+            return
+        grad = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+        gd = ImageDraw.Draw(grad)
+        for y in range(bb[1], bb[3] + 1):
+            k = (y - bb[1]) / max(1, bb[3] - bb[1])
+            if kind == "gold":
+                c = (int(255 - 45 * k), int(226 - 86 * k), int(140 - 90 * k), 255)
+            else:   # bạc
+                v = max(150, int(250 - 120 * abs(k - 0.35)))
+                c = (v, v, min(255, v + 6), 255)
+            gd.line([(0, y), (W, y)], fill=c)
+        glow = m.filter(ImageFilter.GaussianBlur(10)).point(lambda a: int(a * 0.9))
+        bg.paste(Image.new("RGBA", (W, H), (0, 0, 0, 255)), (0, 0), glow)
+        bg.paste(grad, (0, 0), m)
+
+    days = ["THỨ HAI", "THỨ BA", "THỨ TƯ", "THỨ NĂM", "THỨ SÁU", "THỨ BẢY", "CHỦ NHẬT"]
+    paint(days[t.weekday()], alert_font(26), (W - 50, 44), "silver", "ra")
+    paint(t.strftime("%d/%m/%Y  %H:%M"), alert_font(32), (W - 50, 76), "silver", "ra")
+
+    shown = items[:2]
+    rows = 2 + 2 * len(shown)
+    y = max(190, (H - (110 + 70 + len(shown) * 120)) // 2 + 40)
+    paint("TIN MẠNH", alert_font(120), (W // 2, y - 20), "gold")
+    paint(f"CÒN {mins} PHÚT NỮA CÔNG BỐ", alert_font(46), (W // 2, y + 120), "gold")
+    y += 215
+    for name, fc, pv in shown:
+        paint(name.upper(), alert_font(44), (W // 2, y), "gold")
+        paint(f"Dự báo {fc}   ·   Kỳ trước {pv}", alert_font(34), (W // 2, y + 56), "gold")
+        y += 120
     out = io.BytesIO()
-    img.save(out, "JPEG", quality=92)
+    bg.convert("RGB").save(out, "JPEG", quality=92)
     return out.getvalue()
 
 
@@ -599,7 +638,7 @@ def check_calendar(st: dict) -> None:
     for key, items in groups.items():
         t = items[0][0].astimezone(TZ)
         mins = max(1, round((t - now).total_seconds() / 60))
-        lines = [f"🔴 <b>TIN ĐỎ USD: CÒN {mins} PHÚT NỮA SẼ CÔNG BỐ</b>",
+        lines = [f"🔴 <b>TIN MẠNH: CÒN {mins} PHÚT NỮA SẼ CÔNG BỐ</b>",
                  f"⏰ {t:%H:%M} (giờ VN) - {t:%d/%m/%Y}", ""]
         inverse = False
         for _, e in items:
