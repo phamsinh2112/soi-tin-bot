@@ -4,6 +4,7 @@ kèm nội dung tóm tắt dưới 300 từ. Không chèn link Telegram nào và
 from __future__ import annotations
 
 import calendar
+import html
 import io
 import json
 import os
@@ -25,7 +26,7 @@ BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
 CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")          # @tenkenh hoặc -100xxxxxxxxxx
 ANTHROPIC_API_KEY = os.getenv("ANTHROPIC_API_KEY")  # tuỳ chọn: tóm tắt tiếng Việt
 CLAUDE_MODEL = os.getenv("CLAUDE_MODEL", "claude-haiku-5-5")
-INTERVAL_MIN = int(os.getenv("INTERVAL_MIN", "60"))      # 1 giờ / vòng
+INTERVAL_MIN = int(os.getenv("INTERVAL_MIN", "120"))     # 2 giờ / bài
 MAX_PER_CYCLE = int(os.getenv("MAX_PER_CYCLE", "1"))      # 1 tin / vòng
 TZ = ZoneInfo(os.getenv("TZ_NAME", "Asia/Ho_Chi_Minh"))
 FONT_PATH = os.getenv("FONT_PATH")                # font Bold hỗ trợ tiếng Việt
@@ -395,14 +396,16 @@ def load_state() -> dict:
         d = json.loads(SEEN_FILE.read_text())
         if isinstance(d, dict) and d.get("v") == 2:
             return {"v": 2, "seen": d.get("seen", []), "pending": d.get("pending", {}),
-                    "used": d.get("used", [])}
-    return {"v": 2, "seen": [], "pending": {}, "used": []}
+                    "used": d.get("used", []), "alerted": d.get("alerted", []),
+                    "last_news": d.get("last_news", 0)}
+    return {"v": 2, "seen": [], "pending": {}, "used": [], "alerted": [], "last_news": 0}
 
 
 def save_state(st: dict) -> None:
     if DRY or TEST_MODE:
         return
     st["seen"], st["used"] = st["seen"][-3000:], st["used"][-3000:]
+    st["alerted"] = st["alerted"][-200:]
     SEEN_FILE.write_text(json.dumps(st, ensure_ascii=False))
 
 
@@ -530,6 +533,69 @@ def run_cycle_nokey(st: dict, first_run: bool = False) -> bool:
     return False
 
 
+# ---------------------------------------------------------------- lịch kinh tế (Forex Factory)
+CAL_URL = "https://nfs.faireconomy.media/ff_calendar_thisweek.json"
+ALERT_MIN = int(os.getenv("ALERT_MIN", "15"))   # báo trước bao nhiêu phút
+CAL = {"ts": 0, "events": []}
+VN_TITLE = {"Core PPI m/m": "PPI lõi (tháng)", "PPI m/m": "PPI - giá sản xuất (tháng)",
+            "Core CPI m/m": "CPI lõi (tháng)", "CPI m/m": "CPI - lạm phát (tháng)", "CPI y/y": "CPI - lạm phát (năm)",
+            "Retail Sales m/m": "Doanh số bán lẻ (tháng)", "Core Retail Sales m/m": "Doanh số bán lẻ lõi (tháng)",
+            "Non-Farm Employment Change": "Bảng lương phi nông nghiệp (NFP)", "Unemployment Rate": "Tỷ lệ thất nghiệp",
+            "Federal Funds Rate": "Quyết định lãi suất Fed", "FOMC Statement": "Tuyên bố FOMC",
+            "FOMC Press Conference": "Họp báo FOMC", "Unemployment Claims": "Đơn xin trợ cấp thất nghiệp",
+            "Advance GDP q/q": "GDP sơ bộ (quý)", "Final GDP q/q": "GDP cuối cùng (quý)",
+            "ISM Manufacturing PMI": "PMI sản xuất ISM", "ISM Services PMI": "PMI dịch vụ ISM",
+            "Core PCE Price Index m/m": "PCE lõi (tháng)", "ADP Non-Farm Employment Change": "Việc làm ADP"}
+
+
+def load_calendar() -> list:
+    if time.time() - CAL["ts"] > 1800:
+        CAL["ts"] = time.time()           # lỗi cũng đợi 30 phút mới thử lại (tránh bị chặn)
+        try:
+            r = requests.get(CAL_URL, headers=UA, timeout=20)
+            r.raise_for_status()
+            CAL["events"] = [e for e in r.json() if e.get("country") == "USD" and e.get("impact") == "High"]
+            print(f"Lịch kinh tế: {len(CAL['events'])} tin đỏ USD trong tuần.")
+        except Exception as e:
+            print(f"Lỗi tải lịch kinh tế: {e}")
+    return CAL["events"]
+
+
+def check_calendar(st: dict) -> None:
+    now = datetime.now(TZ)
+    groups = {}
+    for e in load_calendar():
+        try:
+            t = datetime.fromisoformat(e["date"])
+        except Exception:
+            continue
+        mins = (t - now).total_seconds() / 60
+        if 0 < mins <= ALERT_MIN and e["date"] not in st["alerted"]:
+            groups.setdefault(e["date"], []).append((t, e))
+    for key, items in groups.items():
+        t = items[0][0].astimezone(TZ)
+        mins = max(1, round((t - now).total_seconds() / 60))
+        lines = [f"🔴 <b>TIN ĐỎ USD: CÒN {mins} PHÚT NỮA SẼ CÔNG BỐ</b>",
+                 f"⏰ {t:%H:%M} (giờ VN) - {t:%d/%m/%Y}", ""]
+        inverse = False
+        for _, e in items:
+            ti = e.get("title", "")
+            inverse |= "Unemployment" in ti or "Jobless" in ti
+            lines.append(f"📊 <b>{html.escape(VN_TITLE.get(ti, ti))}</b>")
+            lines.append(f"   • Thị trường dự báo: <b>{html.escape(e.get('forecast') or 'chưa có')}</b>")
+            lines.append(f"   • Kỳ trước: {html.escape(e.get('previous') or 'chưa có')}")
+        if inverse:
+            lines += ["", "Số liệu tốt hơn dự báo (thất nghiệp thấp hơn) thường hỗ trợ USD, gây áp lực lên vàng, BTC; kém hơn thì ngược lại."]
+        else:
+            lines += ["", "Số liệu cao hơn dự báo thường hỗ trợ USD, gây áp lực lên vàng, BTC; thấp hơn dự báo thì ngược lại. Biến động mạnh quanh giờ ra tin, anh em chú ý quản lý vốn."]
+        if DRY:
+            print("\n".join(lines))
+        else:
+            tg("sendMessage", data={"chat_id": CHAT_ID, "parse_mode": "HTML", "text": "\n".join(lines)})
+        st["alerted"].append(key)
+        save_state(st)
+
+
 def main() -> None:
     if not DRY and not (BOT_TOKEN and CHAT_ID):
         sys.exit("Thiếu TELEGRAM_BOT_TOKEN hoặc TELEGRAM_CHAT_ID.")
@@ -537,20 +603,26 @@ def main() -> None:
         print("Không có ANTHROPIC_API_KEY: chạy chế độ tin tiếng Việt trực tiếp (không dịch/tóm tắt).")
     first_run = not SEEN_FILE.exists()
     st = load_state()
+    wait = INTERVAL_SEC or INTERVAL_MIN * 60
     while True:
-        (run_cycle if ANTHROPIC_API_KEY else run_cycle_nokey)(st, first_run)
-        save_state(st)
-        first_run = False
+        try:
+            check_calendar(st)
+        except Exception as e:
+            print(f"Lỗi báo tin đỏ: {e}")
+        if time.time() - st.get("last_news", 0) >= wait:
+            (run_cycle if ANTHROPIC_API_KEY else run_cycle_nokey)(st, first_run)
+            st["last_news"] = time.time()
+            save_state(st)
+            first_run = False
+            if MAX_POSTS and POSTED >= MAX_POSTS:
+                print(f"Đã đăng đủ {POSTED} bài thử, dừng.")
+                break
         if DRY or "--once" in sys.argv:
             break
-        if MAX_POSTS and POSTED >= MAX_POSTS:
-            print(f"Đã đăng đủ {POSTED} bài thử, dừng.")
-            break
-        wait = INTERVAL_SEC or INTERVAL_MIN * 60
-        if STOP_AFTER_MIN and time.time() - START_TS + wait > STOP_AFTER_MIN * 60:
+        if STOP_AFTER_MIN and time.time() - START_TS + 60 > STOP_AFTER_MIN * 60:
             print("Hết thời gian của lượt chạy này, thoát để lượt kế tiếp chạy.")
             break
-        time.sleep(wait)
+        time.sleep(60)
 
 
 if __name__ == "__main__":
