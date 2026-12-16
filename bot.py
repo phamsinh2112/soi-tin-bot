@@ -353,6 +353,30 @@ def make_banner(image_url: str, title: str, when: datetime) -> bytes:
     return out.getvalue()
 
 
+def make_alert_banner(items: list, t: datetime, mins: int) -> bytes:
+    """Banner tin đỏ: nền tối đỏ, không cần ảnh nguồn. items = [(tên, dự báo, kỳ trước)]."""
+    W, H = 1280, 720
+    img = Image.new("RGB", (W, H), (12, 12, 16))
+    d = ImageDraw.Draw(img)
+    for y in range(H):  # nền chuyển sắc đen -> đỏ sẫm
+        k = y / H
+        d.line([(0, y), (W, y)], fill=(int(14 + 70 * k), int(12 + 6 * k), int(16 + 8 * k)))
+    f_tag, f_date, f_big, f_name, f_sub = load_font(26), load_font(30), load_font(92), load_font(44), load_font(34)
+    d.polygon([(40, 40), (400, 40), (385, 88), (40, 88)], fill=(220, 30, 30))
+    d.text((62, 50), "TIN ĐỎ USD SẮP RA", font=f_tag, fill="white")
+    d.text((W - 60, 40), t.strftime("%A").upper(), font=f_tag, fill=GREEN, anchor="ra", stroke_width=2, stroke_fill="black")
+    d.text((W - 60, 68), t.strftime("%d/%m/%Y  %H:%M"), font=f_date, fill=GREEN, anchor="ra", stroke_width=2, stroke_fill="black")
+    d.text((50, 130), f"CÒN {mins} PHÚT", font=f_big, fill="white")
+    y = 270
+    for name, fc, pv in items[:3]:
+        d.text((50, y), name.upper(), font=f_name, fill="white")
+        d.text((50, y + 58), f"Dự báo: {fc}     Kỳ trước: {pv}", font=f_sub, fill=(255, 205, 80))
+        y += 140
+    out = io.BytesIO()
+    img.save(out, "JPEG", quality=92)
+    return out.getvalue()
+
+
 # ---------------------------------------------------------------- Telegram
 def tg(method: str, **kw):
     r = requests.post(f"https://api.telegram.org/bot{BOT_TOKEN}/{method}", timeout=60, **kw)
@@ -588,10 +612,23 @@ def check_calendar(st: dict) -> None:
             lines += ["", "Số liệu tốt hơn dự báo (thất nghiệp thấp hơn) thường hỗ trợ USD, gây áp lực lên vàng, BTC; kém hơn thì ngược lại."]
         else:
             lines += ["", "Số liệu cao hơn dự báo thường hỗ trợ USD, gây áp lực lên vàng, BTC; thấp hơn dự báo thì ngược lại. Biến động mạnh quanh giờ ra tin, anh em chú ý quản lý vốn."]
+        text = "\n".join(lines)
+        rows = [(VN_TITLE.get(e.get("title", ""), e.get("title", "")), e.get("forecast") or "chưa có",
+                 e.get("previous") or "chưa có") for _, e in items]
+        try:
+            banner = make_alert_banner(rows, t, mins)
+        except Exception as ex:
+            print(f"Lỗi vẽ banner tin đỏ: {ex}")
+            banner = None
         if DRY:
-            print("\n".join(lines))
+            print(text)
+            if banner:
+                Path("alert_test.jpg").write_bytes(banner)
+        elif banner:
+            tg("sendPhoto", data={"chat_id": CHAT_ID, "parse_mode": "HTML", "caption": text[:1020]},
+               files={"photo": ("alert.jpg", banner, "image/jpeg")})
         else:
-            tg("sendMessage", data={"chat_id": CHAT_ID, "parse_mode": "HTML", "text": "\n".join(lines)})
+            tg("sendMessage", data={"chat_id": CHAT_ID, "parse_mode": "HTML", "text": text})
         st["alerted"].append(key)
         save_state(st)
 
